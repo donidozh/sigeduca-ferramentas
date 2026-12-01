@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SIGEDUCA - Ferramentas - Analisador de Dependências Integrado
 // @namespace    http://tampermonkey.net/
-// @version      1.0.8
+// @version      1.0.9
 // @description  Extrai históricos de dependência no SIGEDUCA e aplica, no próprio navegador, a lógica da planilha Analisador de dependências 2024.
 // @author       Elder Martins / lógica de extração baseada no trabalho de Roberson Arruda
 // @match        *://sigeduca.seduc.mt.gov.br/ged/*
@@ -18,7 +18,7 @@
 
     // A versão vem do cabeçalho instalado no Tampermonkey.
     const ATUALIZACAO_SCRIPT = Object.freeze({
-        versao: typeof GM_info === 'object' ? GM_info.script.version : '1.0.8',
+        versao: typeof GM_info === 'object' ? GM_info.script.version : '1.0.9',
         updateUrl: 'https://raw.githubusercontent.com/donidozh/sigeduca-ferramentas/main/ged/analisador-dependencias.user.js',
         installUrl: 'https://raw.githubusercontent.com/donidozh/sigeduca-ferramentas/main/ged/analisador-dependencias.user.js'
     });
@@ -80,6 +80,7 @@
         codigos: [],
         indiceAtual: 0,
         linhasHistorico: [],
+        matriculas: {},
         erros: [],
         inicio: null,
         fim: null
@@ -344,7 +345,7 @@
                 if (terminou) return;
                 terminou = true;
                 iframe.onload = null;
-                reject(new Error('Tempo esgotado carregando o detalhe do histórico.'));
+                reject(new Error('Tempo esgotado ao carregar a página de consulta.'));
             }, timeoutMs);
 
             iframe.onload = () => {
@@ -474,6 +475,51 @@
     // ETAPA 1 - CONSULTA DA LISTA DE HISTÓRICOS
     // Lógica mantida do Extrator de dependências de Roberson Arruda.
     // =====================================================================
+
+    function lerTurmaTurno(doc, sufixo) {
+        const turma = texto(doc.getElementById('span_vGERTURSAL_' + sufixo));
+        const turno = texto(doc.getElementById('span_vGERTRNDSC_' + sufixo));
+        if (!turma && !turno) return '';
+        return [turma || 'Turma não informada', turno || 'Turno não informado'].join(' / ');
+    }
+
+    async function consultarMatricula(codigo) {
+        const url = new URL('hwmgedmanutencaomatricula.aspx', location.href);
+        const iframe = await carregarIframe(url.href);
+        const doc = iframe.contentDocument;
+        const input = doc?.getElementById('vGEDALUCOD');
+        const botao = doc?.getElementsByName('BCONSULTAR')[0];
+        if (!input || !botao) throw new Error('Formulário de matrícula indisponível.');
+        const seletor = '[id^="span_vGEDMATCOD_"]';
+        const anteriores = new Set(Array.from(doc.querySelectorAll(seletor), texto).filter(Boolean));
+        input.value = codigo;
+        input.dispatchEvent(new iframe.contentWindow.Event('blur'));
+        await delay(50);
+        botao.click();
+        const inicio = Date.now();
+        while (Date.now() - inicio < TIMEOUT_CONSULTA_MS) {
+            await delay(200);
+            const atual = iframe.contentDocument;
+            if (atual?.getElementById('vGEDALUCOD')?.value.trim() !== codigo) continue;
+            const erro = texto(atual.querySelector('#gxErrorViewer .erro'));
+            if (erro) throw new Error(erro);
+            const registros = Array.from(atual.querySelectorAll(seletor)).filter(el => /^[1-9]\d*$/.test(texto(el)));
+            if (!registros.length || registros.some(el => anteriores.has(texto(el)))) continue;
+            const turmas = new Set();
+            for (const el of registros) {
+                const sufixo = el.id.slice('span_vGEDMATCOD_'.length);
+                const dados = lerTurmaTurno(atual, sufixo);
+                if (dados) turmas.add(dados);
+            }
+            if (turmas.size === 1) return [...turmas][0];
+            if (turmas.size > 1) return 'Conferir matrículas: ' + [...turmas].join(' | ');
+        }
+        throw new Error('A consulta de matrícula não confirmou uma turma.');
+    }
+
+    function turmaTurno(codigo) {
+        return estado.matriculas[codigo] || 'Matrícula não consultada';
+    }
 
     async function consultarCodigosHistorico(codigoAluno) {
         const input = document.getElementById('vGEDALUCOD');
@@ -781,6 +827,7 @@
             codigos,
             indiceAtual: 0,
             linhasHistorico: [],
+            matriculas: {},
             erros: [],
             inicio: new Date().toISOString(),
             fim: null
@@ -814,7 +861,14 @@
     async function processarLote() {
         while (estado.indiceAtual < estado.codigos.length && estado.rodando) {
             const codigo = estado.codigos[estado.indiceAtual];
-            atualizarProgresso(`Consultando aluno ${codigo}...`);
+            atualizarProgresso(`Consultando matrícula do aluno ${codigo}...`);
+            try {
+                estado.matriculas[codigo] = await consultarMatricula(codigo);
+            } catch (e) {
+                estado.matriculas[codigo] = 'Matrícula não confirmada';
+                estado.erros.push({ codigo, erro: 'Matrícula: ' + e.message });
+                addLog(`Aluno ${codigo}: matrícula não confirmada.`, '#fde68a');
+            }
             addLog(`Aluno ${codigo}: consultando lista de históricos...`);
 
             try {
@@ -875,6 +929,7 @@
             codigos: estado.codigos,
             indiceAtual: estado.indiceAtual,
             linhasHistorico: estado.linhasHistorico,
+            matriculas: estado.matriculas,
             erros: estado.erros,
             inicio: estado.inicio,
             fim: estado.fim
@@ -900,6 +955,7 @@
             rodando: false,
             pausaSolicitada: false,
             codigos: cp.codigos || [],
+            matriculas: cp.matriculas || {},
             indiceAtual: Number(cp.indiceAtual || 0),
             linhasHistorico: Array.isArray(cp.linhasHistorico) ? cp.linhasHistorico : [],
             erros: Array.isArray(cp.erros) ? cp.erros : [],
@@ -929,6 +985,7 @@
             codigos: [],
             indiceAtual: 0,
             linhasHistorico: [],
+            matriculas: {},
             erros: [],
             inicio: null,
             fim: null
@@ -1071,8 +1128,7 @@
 
         // SOMENTE PARA O PDF/IMPRESSÃO:
         // agrupa as linhas por aluno + série/ano, reunindo em uma única célula
-        // todas as disciplinas pendentes daquele ano. Os CSVs permanecem
-        // exatamente com a estrutura anterior.
+        // todas as disciplinas pendentes daquele ano.
         const mapaPdf = new Map();
 
         for (const r of relatorio) {
@@ -1156,11 +1212,12 @@
                     <td class="aluno">${escaparHtml(r.aluno)}</td>
                     <td class="serie">${escaparHtml(r.serie)}</td>
                     <td class="disciplinas">${r.disciplinas.map(d => escaparHtml(d)).join(', ')}</td>
+                    <td>${escaparHtml(turmaTurno(r.codigo))}</td>
                 </tr>
             `).join('')
             : `
                 <tr>
-                    <td colspan="4" class="sem-dados">Nenhuma dependência pendente foi identificada.</td>
+                    <td colspan="5" class="sem-dados">Nenhuma dependência pendente foi identificada.</td>
                 </tr>
             `;
 
@@ -1320,6 +1377,7 @@
                 <col style="width:70mm">
                 <col style="width:38mm">
                 <col>
+                <col style="width:46mm">
             </colgroup>
             <thead>
                 <tr>
@@ -1327,6 +1385,7 @@
                     <th>ALUNO</th>
                     <th>SÉRIE DA DEPENDÊNCIA</th>
                     <th>DISCIPLINAS PENDENTES</th>
+                    <th>TURMA / TURNO</th>
                 </tr>
             </thead>
             <tbody>${linhasTabela}</tbody>
@@ -1416,12 +1475,13 @@
             }
         }
 
-        const linhas = [['CÓDIGO', 'ALUNO', 'DEPENDÊNCIAS']];
+        const linhas = [['CÓDIGO', 'ALUNO', 'DEPENDÊNCIAS', 'TURMA / TURNO']];
         for (const a of mapa.values()) {
             linhas.push([
                 a.codigo,
                 limparNomeAluno(a.aluno),
-                Array.from(a.disciplinas).join(' | ')
+                Array.from(a.disciplinas).join(' | '),
+                turmaTurno(a.codigo)
             ]);
         }
 
@@ -1441,7 +1501,7 @@
         const cab = [
             'CÓDIGO', 'ALUNO', 'SITUAÇÃO HISTÓRICO', 'SÉRIE', 'ÁREA',
             'DISCIPLINA', 'DEPENDÊNCIA PAGA', 'CÓDIGO HISTÓRICO ORIGEM',
-            'CÓDIGO HISTÓRICO PAGAMENTO', 'DETALHE PAGAMENTO'
+            'CÓDIGO HISTÓRICO PAGAMENTO', 'DETALHE PAGAMENTO', 'TURMA / TURNO'
         ];
 
         const linhas = [cab];
@@ -1457,7 +1517,7 @@
                 r.paga,
                 r.codigoHistoricoOrigem,
                 r.codigoHistoricoPagamento,
-                r.detalhePagamento
+                r.detalhePagamento, turmaTurno(r.codigo)
             ]);
         }
 
@@ -1465,7 +1525,7 @@
         for (const r of analisadas.filter(x => x.qtdDependentes === 0)) {
             linhas.push([
                 r.codigo, limparNomeAluno(r.aluno), r.situacaoHistorico, r.serie, r.area,
-                '', '', r.codigoHistorico, '', ''
+                '', '', r.codigoHistorico, '', '', turmaTurno(r.codigo)
             ]);
         }
 
