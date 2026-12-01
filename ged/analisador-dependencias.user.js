@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SIGEDUCA - Ferramentas - Analisador de Dependências Integrado
 // @namespace    http://tampermonkey.net/
-// @version      1.0.9
+// @version      1.0.10
 // @description  Extrai históricos de dependência no SIGEDUCA e aplica, no próprio navegador, a lógica da planilha Analisador de dependências 2024.
 // @author       Elder Martins / lógica de extração baseada no trabalho de Roberson Arruda
 // @match        *://sigeduca.seduc.mt.gov.br/ged/*
@@ -18,7 +18,7 @@
 
     // A versão vem do cabeçalho instalado no Tampermonkey.
     const ATUALIZACAO_SCRIPT = Object.freeze({
-        versao: typeof GM_info === 'object' ? GM_info.script.version : '1.0.9',
+        versao: typeof GM_info === 'object' ? GM_info.script.version : '1.0.10',
         updateUrl: 'https://raw.githubusercontent.com/donidozh/sigeduca-ferramentas/main/ged/analisador-dependencias.user.js',
         installUrl: 'https://raw.githubusercontent.com/donidozh/sigeduca-ferramentas/main/ged/analisador-dependencias.user.js'
     });
@@ -79,6 +79,7 @@
         pausaSolicitada: false,
         codigos: [],
         indiceAtual: 0,
+        repeticoes: null,
         linhasHistorico: [],
         matriculas: {},
         erros: [],
@@ -826,6 +827,7 @@
             pausaSolicitada: false,
             codigos,
             indiceAtual: 0,
+            repeticoes: null,
             linhasHistorico: [],
             matriculas: {},
             erros: [],
@@ -842,11 +844,11 @@
 
     async function retomarLote() {
         if (estado.rodando) return;
-        if (!estado.codigos?.length || estado.indiceAtual >= estado.codigos.length) return;
+        if (!temTrabalhoPendente()) return;
 
         estado.rodando = true;
         estado.pausaSolicitada = false;
-        addLog(`Retomando no aluno ${estado.indiceAtual + 1}/${estado.codigos.length}.`, '#c4b5fd');
+        addLog('Retomando processamento.', '#c4b5fd');
         atualizarBotoes();
         await processarLote();
     }
@@ -858,47 +860,79 @@
         atualizarBotoes();
     }
 
-    async function processarLote() {
-        while (estado.indiceAtual < estado.codigos.length && estado.rodando) {
-            const codigo = estado.codigos[estado.indiceAtual];
+    function codigosComErro() {
+        return [...new Set(estado.erros.map(item => item.codigo))];
+    }
+
+    function temTrabalhoPendente() {
+        return estado.indiceAtual < estado.codigos.length ||
+            (estado.repeticoes ?? codigosComErro()).length > 0;
+    }
+
+    async function processarAluno(codigo, repetindo) {
+        const anteriores = estado.erros.filter(item => item.codigo === codigo);
+        const erros = [];
+        const falhaMatricula = item => item.etapa === 'matricula' ||
+            (!item.etapa && item.erro.startsWith('Matrícula: '));
+
+        if (!repetindo || anteriores.some(falhaMatricula)) {
             atualizarProgresso(`Consultando matrícula do aluno ${codigo}...`);
             try {
                 estado.matriculas[codigo] = await consultarMatricula(codigo);
             } catch (e) {
                 estado.matriculas[codigo] = 'Matrícula não confirmada';
-                estado.erros.push({ codigo, erro: 'Matrícula: ' + e.message });
+                erros.push({ codigo, etapa: 'matricula', erro: 'Matrícula: ' + e.message });
                 addLog(`Aluno ${codigo}: matrícula não confirmada.`, '#fde68a');
             }
-            addLog(`Aluno ${codigo}: consultando lista de históricos...`);
+        }
 
+        if (!repetindo || anteriores.some(item => !falhaMatricula(item))) {
+            addLog(`Aluno ${codigo}: consultando lista de históricos...`);
+            const linhasAluno = [];
             try {
                 const historicos = await consultarCodigosHistorico(codigo);
+                addLog(`Aluno ${codigo}: ${historicos.length} histórico(s) selecionado(s).`, '#93c5fd');
 
-                if (!historicos.length) {
-                    addLog(`Aluno ${codigo}: nenhuma progressão/dependência histórica selecionada.`, '#93c5fd');
-                } else {
-                    addLog(`Aluno ${codigo}: ${historicos.length} histórico(s) selecionado(s).`, '#93c5fd');
-                }
-
-                for (let h = 0; h < historicos.length; h++) {
-                    const hist = historicos[h];
-                    atualizarProgresso(`Aluno ${codigo}: extraindo histórico ${h + 1}/${historicos.length}...`);
+                for (const [indice, hist] of historicos.entries()) {
+                    atualizarProgresso(`Aluno ${codigo}: extraindo histórico ${indice + 1}/${historicos.length}...`);
                     const linhas = await extrairDetalheHistorico(hist);
-                    estado.linhasHistorico.push(...linhas);
+                    linhasAluno.push(...linhas);
                     addLog(`Histórico ${hist.codigoHistorico}: ${linhas.length} área(s) extraída(s).`, '#d1fae5');
                 }
+                if (repetindo) {
+                    estado.linhasHistorico = estado.linhasHistorico.filter(linha => linha.codigo !== codigo);
+                }
+                estado.linhasHistorico.push(...linhasAluno);
             } catch (e) {
+                // As duas extrações seguem a ordem dos históricos. Conserva a mais completa.
+                const anterioresAluno = repetindo ? estado.linhasHistorico.filter(linha => linha.codigo === codigo) : [];
+                if (linhasAluno.length > anterioresAluno.length) {
+                    if (repetindo) estado.linhasHistorico = estado.linhasHistorico.filter(linha => linha.codigo !== codigo);
+                    estado.linhasHistorico.push(...linhasAluno);
+                }
                 const msg = e instanceof Error ? e.message : String(e);
-                estado.erros.push({ codigo, erro: msg });
+                erros.push({ codigo, etapa: 'historico', erro: msg });
                 addLog(`Aluno ${codigo}: ${msg}`, '#fca5a5');
             }
+        }
+        if (repetindo) estado.erros = estado.erros.filter(item => item.codigo !== codigo);
+        estado.erros.push(...erros);
+    }
 
-            estado.indiceAtual++;
+    async function processarLote() {
+        while (estado.rodando && temTrabalhoPendente()) {
+            const repetindo = estado.indiceAtual >= estado.codigos.length;
+            if (repetindo && estado.repeticoes === null) estado.repeticoes = codigosComErro();
+            const codigo = repetindo ? estado.repeticoes[0] : estado.codigos[estado.indiceAtual];
+            if (repetindo) addLog(`Reprocessando aluno ${codigo} após erro.`, '#065195');
+            await processarAluno(codigo, repetindo);
+            if (repetindo) estado.repeticoes.shift();
+            else estado.indiceAtual++;
             salvarCheckpoint();
             salvarResultadoParcial();
             renderizarTudo();
 
-            if (estado.pausaSolicitada) {
+            if (estado.pausaSolicitada && temTrabalhoPendente()) {
                 estado.rodando = false;
                 estado.pausaSolicitada = false;
                 salvarCheckpoint();
@@ -907,17 +941,18 @@
                 atualizarProgresso('Pausado. Clique em Retomar para continuar.');
                 return;
             }
-
             await delay(INTERVALO_ENTRE_ALUNOS_MS);
         }
 
+        estado.pausaSolicitada = false;
         estado.rodando = false;
         estado.fim = new Date().toISOString();
         salvarCheckpoint();
         salvarResultadoParcial();
         renderizarTudo();
         atualizarProgresso('Concluído.');
-        addLog('Análise concluída.', '#86efac');
+        const restantes = codigosComErro().length;
+        addLog(restantes ? `Concluído com erro em ${restantes} código(s) após a segunda tentativa.` : 'Análise concluída.', restantes ? '#b02a37' : '#198754');
     }
 
     // =====================================================================
@@ -928,6 +963,7 @@
         salvarJson(CHAVE_CHECKPOINT, {
             codigos: estado.codigos,
             indiceAtual: estado.indiceAtual,
+            repeticoes: estado.repeticoes,
             linhasHistorico: estado.linhasHistorico,
             matriculas: estado.matriculas,
             erros: estado.erros,
@@ -957,6 +993,7 @@
             codigos: cp.codigos || [],
             matriculas: cp.matriculas || {},
             indiceAtual: Number(cp.indiceAtual || 0),
+            repeticoes: Array.isArray(cp.repeticoes) ? cp.repeticoes : null,
             linhasHistorico: Array.isArray(cp.linhasHistorico) ? cp.linhasHistorico : [],
             erros: Array.isArray(cp.erros) ? cp.erros : [],
             inicio: cp.inicio || null,
@@ -984,6 +1021,7 @@
             pausaSolicitada: false,
             codigos: [],
             indiceAtual: 0,
+            repeticoes: null,
             linhasHistorico: [],
             matriculas: {},
             erros: [],
@@ -1024,7 +1062,7 @@
         const retomar = document.getElementById('dep-retomar');
         const pausar = document.getElementById('dep-pausar');
 
-        const incompleto = estado.codigos.length > 0 && estado.indiceAtual < estado.codigos.length;
+        const incompleto = temTrabalhoPendente();
 
         if (iniciar) iniciar.disabled = estado.rodando;
         if (retomar) {
@@ -1044,6 +1082,7 @@
     }
 
     function atualizarProgresso(mensagem) {
+        if (!mensagem && estado.repeticoes?.length) mensagem = `Reprocessamento: ${estado.repeticoes.length} código(s) restante(s).`;
         const total = estado.codigos.length;
         const atual = Math.min(estado.indiceAtual, total);
         const pct = total ? Math.round((atual / total) * 100) : 0;
@@ -1054,7 +1093,7 @@
 
         if (textoEl) {
             textoEl.textContent = mensagem || (estado.rodando
-                ? `Processando ${atual + 1} de ${total}...`
+                ? (atual < total ? `Processando ${atual + 1} de ${total}...` : 'Finalizando consultas...')
                 : total && atual >= total
                     ? `Finalizado: ${total} de ${total} aluno(s).`
                     : total
